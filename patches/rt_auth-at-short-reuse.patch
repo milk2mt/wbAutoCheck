@@ -1,0 +1,378 @@
+--- rt_auth.py.orig.bak	2026-10-20 16:32:14.942361800 +0800
++++ rt_auth.py	2026-10-20 16:35:20.038222700 +0800
+@@ -22,14 +22,24 @@
+   python rt_auth.py                      # 签到 + 派猫猫闭环（与通道 A 行为一致）
+   python rt_auth.py --check              # 只查信息：签到状态/连签天数/积分余额/旅行状态
+   python rt_auth.py --no-travel          # 只签到，跳过派猫猫
++  python rt_auth.py --force-refresh      # 忽略缓存，强制用长效令牌换一次新令牌
++  python rt_auth.py --info               # 查看长效令牌与短效令牌缓存状态（脱敏）
+   python rt_auth.py --forget             # 清除本机保存的令牌（置空覆盖，不删文件）
+ 
++令牌策略（v3.1.7 + 短期复用补丁）：
++  - refresh token（长效）：一次导出/录入，每次刷新后轮换回写，长期自续；
++  - access token（短效）：**短期复用** —— 换到后连同过期时间一起存进本机凭据库，
++    只要在有效期内（默认提前 5 分钟判定过期）就直接复用，不再重复刷新；
++    复用期间若接口判定失效，自动强制刷新一次并重试，不直接判失败。
++    这样每天只跑一次的场景下几乎不产生多余刷新请求，也降低令牌轮换频率。
++
+ 安全约定：
+   - 令牌仅保存在本机 ~/.workbuddy/checkin-rt.json（POSIX 下 0600）；
+   - 任何输出（结果 JSON / 日志 / 推送）都不包含令牌明文；
+   - 令牌等同账号钥匙，请勿分享；如需撤销，重新登录客户端即可。
+ """
+ 
++import base64
+ import json
+ import os
+ import stat
+@@ -63,34 +73,29 @@
+ 
+ HTTP_TIMEOUT = 15
+ 
++# ---- 短期复用策略参数 ----
++AT_SKEW_SEC = 300       # 提前 5 分钟判定过期：留出时钟误差与执行耗时
++AT_FALLBACK_TTL = 1800  # 解析不出 exp 时的保守缓存时长（30 分钟）
++
+ 
+ # ----------------------------------------------------------------------------
+ # 凭据读写（与 web_auth.py 同一套约定：0600 / 置空覆盖，不删除文件）
+ # ----------------------------------------------------------------------------
+-def read_rt():
+-    """读取本机保存的长效令牌；不存在或为空返回 None。"""
++def _read_cred():
++    """读取整个凭据库 JSON；异常/损坏一律返回 {}。"""
+     try:
+         if not os.path.isfile(RT_FILE):
+-            return None
++            return {}
+         with open(RT_FILE, "r", encoding="utf-8") as f:
+             obj = json.load(f)
+-        if isinstance(obj, dict) and obj.get("rt"):
+-            return str(obj["rt"]).strip()
++        return obj if isinstance(obj, dict) else {}
+     except Exception:
+-        return None
+-    return None
++        return {}
+ 
+ 
+-def save_rt(rt, source="manual"):
+-    """落盘长效令牌（仅本机，POSIX 下 0600）。"""
++def _write_cred(obj):
++    """写入凭据库（0600）。"""
+     os.makedirs(WORKBUDDY_DIR, exist_ok=True)
+-    obj = {
+-        "v": 1,
+-        "rt": rt,
+-        "source": source,
+-        "saved_at": int(time.time()),
+-        "version": VERSION,
+-    }
+     with open(RT_FILE, "w", encoding="utf-8") as f:
+         json.dump(obj, f, ensure_ascii=False, indent=2)
+     try:
+@@ -100,6 +105,97 @@
+     return obj
+ 
+ 
++def read_rt():
++    """读取本机保存的长效令牌；不存在或为空返回 None。"""
++    rt = _read_cred().get("rt")
++    return str(rt).strip() if rt else None
++
++
++def save_rt(rt, source="manual"):
++    """落盘长效令牌（仅本机，POSIX 下 0600）。合并写入，保留已缓存的短效令牌。"""
++    obj = _read_cred()
++    obj.update({
++        "v": 2,
++        "rt": rt,
++        "source": source,
++        "saved_at": int(time.time()),
++        "version": VERSION,
++    })
++    return _write_cred(obj)
++
++
++# ----------------------------------------------------------------------------
++# 短效接口令牌（access token）缓存 —— 短期复用
++# ----------------------------------------------------------------------------
++def _jwt_exp(token):
++    """从 JWT payload 解析 exp（Unix 秒）。不是 JWT 或解析失败返回 None。
++
++    注意：长效令牌并非标准 JWT（header 解出来不是 JSON），此时本函数返回 None，
++    由调用方回落到保守缓存时长。
++    """
++    try:
++        parts = str(token).split(".")
++        if len(parts) < 2:
++            return None
++        payload = parts[1]
++        payload += "=" * (-len(payload) % 4)
++        obj = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8", "replace"))
++        exp = obj.get("exp")
++        return int(exp) if exp else None
++    except Exception:
++        return None
++
++
++def read_at():
++    """读取缓存的短效接口令牌；不存在或已过期返回 None。"""
++    obj = _read_cred()
++    at = obj.get("at")
++    if not at:
++        return None
++    now = int(time.time())
++    exp = obj.get("at_exp")
++    try:
++        if exp and int(exp) - AT_SKEW_SEC > now:
++            return str(at)
++        if exp:
++            return None  # 已过期或已进入安全边距
++    except Exception:
++        pass
++    # 没有 exp 信息：回落到保守缓存窗口
++    try:
++        saved = int(obj.get("at_saved_at") or obj.get("saved_at") or 0)
++    except Exception:
++        saved = 0
++    return str(at) if saved and now - saved < AT_FALLBACK_TTL else None
++
++
++def save_at(at, exp=None):
++    """把短效接口令牌及其过期时间写回凭据库（与长效令牌同一文件，0600）。"""
++    try:
++        obj = _read_cred()
++        obj["v"] = 2
++        obj["at"] = at
++        obj["at_exp"] = int(exp) if exp else None
++        obj["at_saved_at"] = int(time.time())
++        _write_cred(obj)
++        return True
++    except Exception:
++        return False
++
++
++def drop_at():
++    """丢弃已缓存的短效令牌（长效令牌保留）。用于强制刷新前的清理。"""
++    try:
++        obj = _read_cred()
++        obj.pop("at", None)
++        obj.pop("at_exp", None)
++        obj.pop("at_saved_at", None)
++        _write_cred(obj)
++        return True
++    except Exception:
++        return False
++
++
+ def delete_rt():
+     """清除令牌：把文件内容置空（保留空文件，不删除文件本身）。"""
+     try:
+@@ -115,21 +211,36 @@
+ def rt_info():
+     """令牌库状态（脱敏，不含明文）。"""
+     try:
+-        if not os.path.isfile(RT_FILE):
+-            return {"configured": False}
+-        with open(RT_FILE, "r", encoding="utf-8") as f:
+-            obj = json.load(f)
++        obj = _read_cred()
+     except Exception:
+         return {"configured": False, "corrupt": True}
+-    rt = obj.get("rt") if isinstance(obj, dict) else None
++    rt = obj.get("rt")
+     if not rt:
+         return {"configured": False}
+-    return {
++    info = {
+         "configured": True,
+         "source": obj.get("source"),
+         "saved_at": obj.get("saved_at"),
+-        "token_masked": _wc.mask_token(rt) if _wc else (rt[:8] + "..."),
++        "token_masked": _wc.mask_token(str(rt)) if _wc else (str(rt)[:8] + "..."),
+     }
++    # 短效令牌缓存状态
++    at = obj.get("at")
++    if at:
++        exp = obj.get("at_exp")
++        now = int(time.time())
++        try:
++            left = int(exp) - now if exp else None
++        except Exception:
++            left = None
++        info["at_cached"] = {
++            "masked": _wc.mask_token(str(at)) if _wc else (str(at)[:8] + "..."),
++            "expires_at": exp,
++            "seconds_left": left,
++            "usable": left is not None and left > AT_SKEW_SEC,
++        }
++    else:
++        info["at_cached"] = {"usable": False, "reason": "尚未缓存接口令牌"}
++    return info
+ 
+ 
+ # ----------------------------------------------------------------------------
+@@ -240,33 +351,23 @@
+         return {"code": -1, "msg": str(e)[:200]}
+ 
+ 
+-def run_rt(check_only=False, do_checkin=True, travel_mode="auto",
+-           location_id=None):
+-    """主流程：长效令牌 → 换新接口令牌 →（可选）签到 →（可选）派猫猫。"""
+-    result = {"status": "unknown", "action": None, "points": None,
+-              "balance": None, "msg": "", "detail": {"channel": "rt"}}
+-
+-    rt = read_rt()
+-    if not rt:
+-        result.update(status="need_setup", action="need_rt_setup",
+-                      msg="尚未配置长效令牌：先运行 "
+-                          "`python scripts/rt_auth.py --export-rt --save` "
+-                          "或 --setup-rt 录入，之后即可全自动签到与派遣。")
+-        return result
++def _refresh_and_store(rt):
++    """用长效令牌换新接口令牌，并把新长效令牌 + 新短效令牌一并落盘。
+ 
++    返回 dict：{"at", "rt", "rotated", "exp", "err"}；err 非空表示失败。
++    """
+     r = refresh_token(rt)
+     if r.get("code") != 0 or not isinstance(r.get("data"), dict):
+-        result.update(
+-            status="error", msg="长效令牌刷新失败 code=%s %s（令牌可能已失效，"
+-                                "请重新导出或录入）" % (r.get("code"), r.get("msg") or ""))
+-        return result
++        return {"at": None, "rt": rt, "rotated": False, "exp": None,
++                "err": "长效令牌刷新失败 code=%s %s（令牌可能已失效，"
++                       "请重新导出或录入）" % (r.get("code"), r.get("msg") or "")}
+ 
+     data = r["data"]
+     at = data.get("accessToken") or ""
+     new_rt = data.get("refreshToken") or ""
+     if not at:
+-        result.update(status="error", msg="刷新应答缺少接口令牌，请稍后重试")
+-        return result
++        return {"at": None, "rt": rt, "rotated": False, "exp": None,
++                "err": "刷新应答缺少接口令牌，请稍后重试"}
+ 
+     # 轮换出的新长效令牌回写本机（写失败不影响本次签到；旧令牌仍可用作兜底）
+     rotated = bool(new_rt and new_rt != rt)
+@@ -274,13 +375,84 @@
+         try:
+             save_rt(new_rt, source="refresh")
+         except Exception:
+-            result["detail"]["rt_rewritten"] = False
++            pass
++
++    # 过期时间：优先用接口给的 expiresIn，其次解析 JWT 的 exp
++    exp = None
++    for key in ("expiresIn", "expires_in", "expireIn", "ttl"):
++        if data.get(key):
++            try:
++                exp = int(time.time()) + int(data[key])
++                break
++            except Exception:
++                pass
++    if not exp:
++        exp = _jwt_exp(at)
++
++    save_at(at, exp)
++    return {"at": at, "rt": (new_rt or rt), "rotated": rotated,
++            "exp": exp, "err": None}
++
++
++def _acquire_token(rt, force=False):
++    """取可用的短效接口令牌：默认短期复用，force=True 时强制刷新。
++
++    返回 dict：{"at", "rt", "reused", "rotated", "err"}。
++    """
++    if not force:
++        at = read_at()
++        if at:
++            return {"at": at, "rt": rt, "reused": True, "rotated": False,
++                    "err": None}
++    drop_at()
++    rf = _refresh_and_store(rt)
++    return {"at": rf["at"], "rt": rf["rt"], "reused": False,
++            "rotated": rf["rotated"], "err": rf["err"]}
++
++
++def run_rt(check_only=False, do_checkin=True, travel_mode="auto",
++           location_id=None, force_refresh=False):
++    """主流程：长效令牌 → 接口令牌 →（可选）签到 →（可选）派猫猫。
++
++    接口令牌走「短期复用」：缓存未过期就直接复用；复用期间若被接口判定失效，
++    自动强制刷新一次并重试，不直接判失败。
++    """
++    result = {"status": "unknown", "action": None, "points": None,
++              "balance": None, "msg": "", "detail": {"channel": "rt"}}
++
++    rt = read_rt()
++    if not rt:
++        result.update(status="need_setup", action="need_rt_setup",
++                      msg="尚未配置长效令牌：先运行 "
++                          "`python scripts/rt_auth.py --export-rt --save` "
++                          "或 --setup-rt 录入，之后即可全自动签到与派遣。")
++        return result
++
++    acq = _acquire_token(rt, force=force_refresh)
++    if acq["err"]:
++        result.update(status="error", msg=acq["err"])
++        return result
++
++    at, rt = acq["at"], acq["rt"]
++    rotated = acq["rotated"]
++    result["detail"]["at_reused"] = acq["reused"]
+     result["detail"]["rt_rotated"] = rotated
+     result["detail"]["token_masked"] = _wc.mask_token(at) if _wc else "***"
+ 
+     # ---- 签到（复用通道 A 实现；已实测本通道令牌被同一接口接受）----
+     if do_checkin:
+         ck = _wc._do_checkin(BILLING_BASE, at, check_only)
++        # 复用的令牌若被接口判定失效：强制刷新后重试一次，不直接判失败
++        if ck.get("status") != "ok" and acq["reused"]:
++            rf = _acquire_token(rt, force=True)
++            if not rf["err"]:
++                at, rt = rf["at"], rf["rt"]
++                rotated = rotated or rf["rotated"]
++                result["detail"]["at_reused"] = False
++                result["detail"]["rt_rotated"] = rotated
++                result["detail"]["at_retry_refreshed"] = True
++                result["detail"]["token_masked"] = _wc.mask_token(at) if _wc else "***"
++                ck = _wc._do_checkin(BILLING_BASE, at, check_only)
+         result["status"] = ck.get("status", result["status"])
+         result["action"] = ck.get("action")
+         result["points"] = ck.get("points")
+@@ -292,6 +464,19 @@
+     if travel_mode != "off":
+         travel = _wc._run_travel(at, auto=(travel_mode == "auto"),
+                                  location_id=location_id)
++        # 同样：复用令牌失效时刷新重试一次（旅行失败本身不影响签到结论）
++        if (not travel.get("available") and acq["reused"]
++                and not result["detail"].get("at_retry_refreshed")):
++            rf = _acquire_token(rt, force=True)
++            if not rf["err"]:
++                at, rt = rf["at"], rf["rt"]
++                rotated = rotated or rf["rotated"]
++                result["detail"]["at_reused"] = False
++                result["detail"]["rt_rotated"] = rotated
++                result["detail"]["at_retry_refreshed"] = True
++                result["detail"]["token_masked"] = _wc.mask_token(at) if _wc else "***"
++                travel = _wc._run_travel(at, auto=(travel_mode == "auto"),
++                                         location_id=location_id)
+         result["travel"] = travel
+         if travel.get("available"):
+             result["msg"] = _wc._append_travel_msg(result.get("msg", ""), travel)
+@@ -405,9 +590,12 @@
+         else:
+             travel_mode = "auto"
+ 
++    force_refresh = "--force-refresh" in argv
++
+     try:
+         res = run_rt(check_only=check_only, do_checkin=do_checkin,
+-                     travel_mode=travel_mode, location_id=location_id)
++                     travel_mode=travel_mode, location_id=location_id,
++                     force_refresh=force_refresh)
+     except Exception as e:
+         res = {"status": "error", "action": None, "points": None,
+                "msg": "脚本未捕获异常: %s" % e, "detail": {"channel": "rt"}}
