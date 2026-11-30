@@ -17,19 +17,27 @@ WorkBuddy 长效令牌 → 本机 + GitHub Secret 自动导出脚本
          → git 凭据管理器（Git Credential Manager）
 
 用法：
-    python scripts/export_token_to_github.py                 # 全流程
+    python scripts/export_token_to_github.py                 # 一键续期：健康则跳过，临近到期才续
+    python scripts/export_token_to_github.py --force         # 强制续期（忽略剩余天数，总是重导）
+    python scripts/export_token_to_github.py --threshold 10  # 剩余 ≤10 天才续（默认 7）
     python scripts/export_token_to_github.py --repo OWNER/REPO
     python scripts/export_token_to_github.py --secret WB_REFRESH_TOKEN
     python scripts/export_token_to_github.py --no-save-local   # 不写本机文件
     python scripts/export_token_to_github.py --no-github       # 只导出本机
     python scripts/export_token_to_github.py --dry-run         # 只解密+校验，不落盘不写 Secret
 
+一键续期逻辑（默认模式）：
+  ① 读本机 checkin-rt.json 的当前令牌
+  ② 用刷新接口实测是否有效 + 看剩余天数
+  ③ 健康且剩余天数 > 阈值（默认 7 天）→ 跳过，输出 action=skip_no_renew
+  ④ 失效或剩余 ≤ 阈值 → 自动走「解密→校验→写本机→写 GitHub Secret」全流程
+
 依赖：
   - 签到 Skill（totorosir-workbuddy-checkin）已安装（解密能力）
   - 写 GitHub Secret 走 API 时需要 PyNaCl：pip install pynacl
   - GitHub 令牌：见上面「令牌来源」
 
-输出：结构化 JSON；退出码 0=全部成功，1=失败。
+输出：结构化 JSON；退出码 0=成功/无需续期，1=失败。
 """
 
 import base64
@@ -265,6 +273,42 @@ def set_secret_via_gh(repo, secret_name, value):
 
 
 # ---------------------------------------------------------------------------
+# 一键续期：检查是否需要续
+# ---------------------------------------------------------------------------
+def read_local_rt():
+    """读本机 checkin-rt.json 的 rt；无则 None。"""
+    try:
+        with open(RT_FILE, "r", encoding="utf-8") as f:
+            return (json.load(f) or {}).get("rt") or None
+    except Exception:
+        return None
+
+
+def auto_check(local_rt, threshold):
+    """判断是否需要续期。返回 (needs_renew, info)。
+
+    判据：刷新接口实测有效 且 剩余天数 > threshold → 不续；
+    其余（无令牌 / 实测失效 / 剩余不足）→ 续。
+    """
+    if not local_rt:
+        return True, {"reason": "本机未配置长效令牌（checkin-rt.json 不存在或为空）"}
+    exp = jwt_exp(local_rt)
+    days = (exp - int(time.time())) / 86400.0 if exp else None
+    ok_v, _ = verify_refresh(local_rt)   # 实测为准，避免只看 exp
+    if ok_v and days is not None and days > threshold:
+        return False, {"days_left": round(days, 1), "verified": True}
+    reasons = []
+    if not ok_v:
+        reasons.append("令牌已失效/被拒")
+    if days is not None and days <= threshold:
+        reasons.append("剩余 %.1f 天（≤ 阈值 %d 天）" % (days, threshold))
+    if not reasons:
+        reasons.append("剩余天数未知")
+    return True, {"reason": "；".join(reasons), "verified": ok_v,
+                  "days_left": round(days, 1) if days is not None else None}
+
+
+# ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
 def main():
@@ -278,6 +322,13 @@ def main():
     save_local_ok = "--no-save-local" not in argv
     do_github = "--no-github" not in argv
     dry_run = "--dry-run" in argv
+    force = "--force" in argv
+    threshold = 7
+    if "--threshold" in argv:
+        try:
+            threshold = max(1, int(argv[argv.index("--threshold") + 1]))
+        except (ValueError, IndexError):
+            pass
 
     if "--repo" in argv:
         i = argv.index("--repo")
@@ -296,6 +347,21 @@ def main():
         "ok": False,
     }
 
+    # ---- 一键续期：先判断是否需要续（默认模式；--force 或 --dry-run 跳过判断）----
+    auto = (not force) and (not dry_run)
+    if auto:
+        local_rt = read_local_rt()
+        needs, auto_info = auto_check(local_rt, threshold)
+        result["auto_check"] = auto_info
+        if not needs:
+            result.update(ok=True, action="skip_no_renew",
+                          note="令牌健康（剩余 %.1f 天，实测有效），无需续期"
+                               % auto_info["days_left"])
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        result["action"] = "renew"
+        log("[续期] %s" % auto_info.get("reason"))
+
     # ---- ① 解密 ----
     try:
         wc = import_decryptor()
@@ -307,10 +373,15 @@ def main():
     exp = jwt_exp(rt)
     result["refresh_token"] = {"masked": mask(rt), "length": len(rt)}
     if exp:
+        days = (exp - int(time.time())) / 86400.0
         result["refresh_token"]["expires_at"] = time.strftime(
             "%Y-%m-%d %H:%M:%S", time.localtime(exp))
-        result["refresh_token"]["days_left"] = round(
-            (exp - int(time.time())) / 86400.0, 1)
+        result["refresh_token"]["days_left"] = round(days, 1)
+        if days < threshold:
+            result["refresh_token"]["warning"] = (
+                "登录态令牌剩余不足 %d 天（%.1f 天），请尽快重新登录 "
+                "WorkBuddy 以刷新登录态，否则下次续期将无新令牌可取"
+                % (threshold, days))
     result["auth_path"] = auth_path
     log("[ok] 解密成功：%s（%s）" % (mask(rt), auth_path))
 
