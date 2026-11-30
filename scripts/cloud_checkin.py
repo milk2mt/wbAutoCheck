@@ -233,7 +233,12 @@ def push_feishu(result):
     url = os.environ.get("FEISHU_WEBHOOK", "").strip()
     if not url:
         return {"skipped": True}
-    ck, tv = result["checkin"], result["travel"]
+    # 令牌刷新失败等情况下 checkin/travel 不存在：用占位对象，避免 KeyError 崩溃
+    ck = result.get("checkin") or {
+        "ok": False, "msg": result.get("error", "未执行"),
+        "streak_days": "-", "balance": "-"}
+    tv = result.get("travel") or {
+        "ok": False, "msg": "未执行（刷新失败或签到未成功）", "state_text": "-"}
     warn = result.get("token_warning")
 
     def block(label, ok, text):
