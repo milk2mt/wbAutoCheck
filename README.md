@@ -1,122 +1,74 @@
-# WorkBuddy 每日签到自动化
+# Buddy 加油站每日签到 + 派猫猫旅行（GitHub Actions 云端版）
 
-每日自动签到 + 派猫猫旅行 + 飞书推送。通过 WBIPC 本地通道调用 API，无需明文 token。
+每天定时在 GitHub 云端 runner 执行一次：先签到，再领已到家的旅行积分、判断是否派新的一趟，最后把结果分块推送到飞书。云端不依赖本机登录态，也不需要常开设备。
 
 ## 架构
 
 ```
-┌─────────────────────────────────────────────────────┐
-│  本地机器（需 WorkBuddy 桌面端运行中）                   │
-│                                                     │
-│  Windows 任务计划 (每日 09:00)                        │
-│    → checkin-and-travel.py                          │
-│      1. 通过 WBIPC 连接 WorkBuddy                    │
-│      2. 签到（幂等：已签到跳过）                        │
-│      3. 派猫猫旅行（先领已到积分，再判断能否派新）         │
-│      4. 推送飞书（签到和旅行状态分开写）                 │
-└─────────────────────────────────────────────────────┘
+本机（一次性 / 令牌临期时运行）
+  python scripts/refresh_token.py
+    → 读本机 WorkBuddy 登录态（wb_decrypt.mjs 调 Electron 原生绑定解密）
+    → 调刷新接口校验有效性
+    → 写入 GitHub Secret: WB_REFRESH_TOKEN
+
+GitHub Actions（ubuntu-latest，每天北京时间 03:00）
+  schedule: 0 19 * * *
+    → 从 secrets.WB_REFRESH_TOKEN 读取长效令牌
+    → 换 accessToken → 签到 → 领旅行积分/派猫 → 推飞书 secrets.FEISHU_WEBHOOK
 ```
 
-## 快速开始
+明文令牌不进仓库、不进日志；Actions 输出与飞书卡片均做脱敏兜底。
 
-### 1. 安装 Python
+## 配置
 
-确保已安装 Python 3.8+（脚本使用系统 Python 3.14）。
+仓库 Secrets（Settings → Secrets and variables → Actions）：
 
-### 2. 配置飞书 Webhook（可选）
+| Secret | 说明 |
+|--------|------|
+| `WB_REFRESH_TOKEN` | 由本机 `scripts/refresh_token.py` 注入，约 30 天有效；临期 7 天飞书告警 |
+| `FEISHU_WEBHOOK` | 飞书群机器人 Webhook 地址 |
+
+## 本机刷新脚本
 
 ```bash
-# 设置环境变量（持久化）
-setx FEISHU_WEBHOOK "https://open.feishu.cn/open-apis/bot/v2/hook/your-webhook-id"
+# 需要 GH_TOKEN 环境变量（或有写权限的 gh CLI / git 凭据管理器）
+python scripts/refresh_token.py --repo milk2mt/wbAutoCheck
+
+# 只解密+校验，不写 Secret
+python scripts/refresh_token.py --dry-run
 ```
 
-或在 Windows 任务计划中配置环境变量。
+脚本用 `shutil.which` 动态定位 `node` / `gh` / `git`，不写死版本号。写 Secret 优先 `gh secret set --body-file -`（令牌走 stdin），否则用 GitHub REST API + PyNaCl 密封（`pip install pynacl`）。
 
-### 3. 手动测试
+## 实测接口（2026-12-28）
 
-```bash
-cd F:\herman\workbuddy\workbuddy-automation
-python scripts\checkin-and-travel.py
-```
+| 步骤 | 方法与路径 | 关键字段 |
+|------|-----------|---------|
+| 刷新令牌 | `POST https://copilot.tencent.com/v2/plugin/auth/token/refresh` | `X-Refresh-Token` → `data.accessToken` |
+| 签到状态 | `POST https://www.workbuddy.cn/v2/billing/meter/checkin-activity-status` | `today_checked_in`, `streak_days`, `total_credits` |
+| 执行签到 | `POST https://www.workbuddy.cn/v2/billing/meter/daily-checkin` | `code=0` 成功 / `10001` 已签到 |
+| 旅行状态 | `GET https://www.workbuddy.cn/activity/growth/buddy/travel/status` | `state`, `record_id`, `daily_limit_reached`, `reward_credit` |
+| 领旅行积分 | `POST https://www.workbuddy.cn/activity/growth/buddy/travel/claim` | `{"record_id": ...}`（兼容 `{}`） |
+| 可选地点 | `GET https://www.workbuddy.cn/activity/growth/buddy/travel/config` | `locations[].id`（动态获取，不写死） |
+| 派猫出发 | `POST https://www.workbuddy.cn/activity/growth/buddy/travel/depart` | `{"location_id": id}` |
 
-### 4. 设置每日自动执行
+鉴权头：`Authorization: Bearer <accessToken>`、`X-User-Id: <JWT sub>`、`X-Product-Code: workbuddy`。
 
-```bash
-# 运行设置脚本
-scripts\setup-task.bat
-```
+## 行为约定
 
-输入执行时间（默认 09:00），任务计划会自动创建。
-
-## 前置条件
-
-- **WorkBuddy 桌面端必须运行中**（脚本通过 WBIPC 管道通信）
-- Python 3.8+
-- Windows 10+
+- **先领再派**：`state=arrived` 先领积分，再重新拉状态判断能否派新；`daily_limit_reached=true` 或 `state=traveling` 直接跳过，绝不重复派。
+- **签到结论独立**：脚本退出码只看签到成功与否；猫猫部分异常不影响签到结论，飞书卡片分「签到」「派猫猫」两块写，结论注明仅以签到为准。
+- **手动触发**：Actions 支持 `workflow_dispatch`，可传 `location` 指定地点 id（留空则按服务端 config 随机）。
+- **日志查看**：`python scripts/cloud_checkin.py --raw` 输出脱敏后的原始接口返回。
 
 ## 文件说明
 
 ```
-workbuddy-automation/
-├── scripts/
-│   ├── checkin-and-travel.py   # 主脚本：签到 + 旅行 + 飞书
-│   └── setup-task.bat          # Windows 任务计划设置
-├── .github/
-│   └── workflows/
-│       └── daily-checkin.yml   # GitHub Actions 配置（备用）
-└── README.md
+scripts/
+├── refresh_token.py      # 本机刷新：登录态 → GitHub Secret
+├── wb_decrypt.mjs        # 本机解密助手（Node 内置 crypto，零依赖）
+├── cloud_checkin.py      # 云端主脚本：签到 + 派猫 + 飞书
+└── daily_routine.py      # 旧版本机直跑脚本（依赖本地 Skill，云端不用）
+.github/workflows/
+└── daily-checkin.yml     # GitHub Actions 定时任务
 ```
-
-## 功能详情
-
-### 签到
-
-| 步骤 | API | 说明 |
-|------|-----|------|
-| 查状态 | `POST /v2/billing/meter/checkin-activity-status` | 检查今天是否已签到 |
-| 签到 | `POST /v2/billing/meter/daily-checkin` | 执行签到（幂等） |
-
-- 已签到 → 跳过，返回成功
-- 未签到 → 执行签到，返回积分
-- `code=10001`（已签到）也视为成功
-
-### 旅行
-
-| 步骤 | API | 说明 |
-|------|-----|------|
-| 查状态 | `GET /activity/growth/buddy/travel/status` | 查当前状态和每日限制 |
-| 领积分 | `POST /activity/growth/buddy/travel/claim` | 领取已到奖励 |
-| 查地点 | `GET /activity/growth/buddy/travel/config` | 获取可选地点 |
-| 出发 | `POST /activity/growth/buddy/travel/depart` | 派出猫猫 |
-
-- 先领已到积分
-- 检查 `daily_limit_reached`，今天已派过则跳过
-- 随机选择地点派出
-- 旅行失败不影响签到退出码
-
-### 飞书推送
-
-- 签到和旅行状态分区块展示
-- 绿色卡片（成功）/ 红色卡片（失败）
-- 包含连续天数、积分、地点等信息
-
-## 已知问题
-
-- **旅行出发 API**：`/activity/growth/buddy/travel/depart` 目前返回 `400 invalid request`，可能是 API 变更或需要特定请求格式。签到功能不受影响。
-
-## 退出码
-
-| 退出码 | 含义 |
-|--------|------|
-| 0 | 签到成功（已签到或新签到） |
-| 1 | 签到失败 |
-| 2 | IPC 连接失败（WorkBuddy 未运行） |
-
-## 故障排查
-
-| 问题 | 原因 | 解决 |
-|------|------|------|
-| IPC 连接失败 | WorkBuddy 未运行 | 启动 WorkBuddy 桌面端 |
-| 签到失败 | 网络/API 问题 | 检查网络连接 |
-| 旅行出发失败 | API 兼容性问题 | 签到不受影响，可忽略 |
-| 飞书未推送 | Webhook 未配置 | 设置 `FEISHU_WEBHOOK` 环境变量 |
